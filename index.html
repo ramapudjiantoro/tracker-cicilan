@@ -245,7 +245,7 @@
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js";
 import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js";
-import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
+import { getFirestore, doc, setDoc, getDoc, deleteDoc, onSnapshot, runTransaction } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyB2W0uGqocau9IaKxMbiqg7FMfsgJUJEOM",
@@ -259,6 +259,10 @@ const firebaseApp = initializeApp(firebaseConfig);
 const auth = getAuth(firebaseApp);
 const db = getFirestore(firebaseApp);
 const trackerDocRef = doc(db, 'tracker', 'shared');
+// Foto bukti transfer disimpan di dokumen terpisah (tracker/proof_<id>), bukan di dalam
+// tracker/shared. Firestore membatasi 1 dokumen maks ~1MB, dan dulu semua foto numpuk
+// di satu dokumen sampai penuh — pembayaran baru jadi ditolak server.
+const proofDocRef = (id) => doc(db, 'tracker', 'proof_' + id);
 
 const EMAILJS_PUBLIC_KEY = 'z6S5-IxWjeS5hUySG';
 const EMAILJS_SERVICE_ID = 'service_mjpvmni';
@@ -266,7 +270,7 @@ const EMAILJS_TEMPLATE_ID = 'template_l0mtsap';
 emailjs.init({ publicKey: EMAILJS_PUBLIC_KEY });
 
 function sendPaymentNotification(date, amt, note, remaining) {
-  emailjs.send(EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, {
+  return emailjs.send(EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, {
     date: fmtDate(date),
     amount: fmtRp(amt),
     note: note || '-',
@@ -276,12 +280,19 @@ function sendPaymentNotification(date, amt, note, remaining) {
 
 const KEY = 'cicilan-laptop-entries';
 const DEBT_KEY = 'cicilan-laptop-total';
+const PROOF_KEY_PREFIX = 'cicilan-laptop-proof-';
 const DEFAULT_TOTAL = 8343700;
 
 let entriesCache = loadLocalEntries();
 let totalCache = loadLocalTotal();
 let applyingRemoteUpdate = false;
+let migrating = false;
+const proofCache = new Map(); // id -> { ver, data }
+const proofLoading = new Set();
 
+function safeSetLocal(key, value) {
+  try { localStorage.setItem(key, value); } catch (err) { console.warn('localStorage penuh/terblokir:', key, err); }
+}
 function loadLocalEntries() {
   try {
     const raw = localStorage.getItem(KEY);
@@ -289,8 +300,56 @@ function loadLocalEntries() {
   } catch { return []; }
 }
 function loadLocalTotal() {
-  const raw = localStorage.getItem(DEBT_KEY);
-  return raw ? parseFloat(raw) : DEFAULT_TOTAL;
+  try {
+    const raw = localStorage.getItem(DEBT_KEY);
+    return raw ? parseFloat(raw) : DEFAULT_TOTAL;
+  } catch { return DEFAULT_TOTAL; }
+}
+
+// Entri yang disimpan ke tracker/shared tidak boleh membawa data foto.
+function stripProof(e) {
+  if (!('proof' in e)) return e;
+  const { proof, ...rest } = e;
+  return { ...rest, hasProof: !!proof || !!e.hasProof };
+}
+function stripAll(entries) {
+  return entries.map(stripProof);
+}
+
+function getProof(entry) {
+  if (entry.proof) return entry.proof; // format lama (foto masih inline)
+  const c = proofCache.get(String(entry.id));
+  if (c && (c.ver || 0) === (entry.proofVer || 0)) return c.data;
+  return null;
+}
+function rememberProof(id, ver, data) {
+  proofCache.set(String(id), { ver: ver || 0, data });
+  safeSetLocal(PROOF_KEY_PREFIX + id, JSON.stringify({ ver: ver || 0, data }));
+}
+function loadProofFromLocal(id) {
+  try {
+    const raw = localStorage.getItem(PROOF_KEY_PREFIX + id);
+    if (raw) { const p = JSON.parse(raw); proofCache.set(String(id), p); return p; }
+  } catch {}
+  return null;
+}
+function ensureProofsLoaded(entries) {
+  entries.forEach(e => {
+    if (e.proof || !e.hasProof || getProof(e)) return;
+    const local = loadProofFromLocal(e.id);
+    if (local && (local.ver || 0) === (e.proofVer || 0)) return;
+    const key = String(e.id);
+    if (proofLoading.has(key)) return;
+    proofLoading.add(key);
+    getDoc(proofDocRef(e.id)).then(snap => {
+      if (snap.exists()) {
+        const d = snap.data();
+        rememberProof(e.id, d.ver, d.data);
+        if (!editingId) render();
+      }
+    }).catch(err => console.error('Gagal ambil bukti transfer', e.id, err))
+      .finally(() => proofLoading.delete(key));
+  });
 }
 
 function loadEntries() {
@@ -299,23 +358,53 @@ function loadEntries() {
 function loadTotal() {
   return totalCache;
 }
+// Simpan ke cache lokal + Firestore. Mengembalikan Promise yang reject kalau server menolak.
 function persist(entries, total) {
   entriesCache = entries;
   totalCache = total;
-  localStorage.setItem(KEY, JSON.stringify(entries));
-  localStorage.setItem(DEBT_KEY, String(total));
-  if (!applyingRemoteUpdate) {
-    setDoc(trackerDocRef, { entries, total }).catch(err => {
-      console.error('Gagal sync ke Firestore:', err);
-      setSyncStatus('⚠️ Gagal sync, cek koneksi');
-    });
-  }
+  safeSetLocal(KEY, JSON.stringify(stripAll(entries)));
+  safeSetLocal(DEBT_KEY, String(total));
+  if (applyingRemoteUpdate) return Promise.resolve();
+  return setDoc(trackerDocRef, { entries: stripAll(entries), total }).catch(err => {
+    console.error('Gagal sync ke Firestore:', err);
+    setSyncStatus('⚠️ Gagal sync, cek koneksi');
+    throw err;
+  });
 }
 function saveEntries(entries) {
-  persist(entries, totalCache);
+  return persist(entries, totalCache);
 }
 function saveTotal(v) {
-  persist(entriesCache, v);
+  return persist(entriesCache, v).catch(() => {});
+}
+
+// Pindahkan foto inline (format lama) ke dokumen terpisah, lalu buang dari tracker/shared.
+async function migrateInlineProofs() {
+  if (migrating) return;
+  const legacy = entriesCache.filter(e => e.proof);
+  if (!legacy.length) return;
+  migrating = true;
+  try {
+    for (const e of legacy) {
+      await setDoc(proofDocRef(e.id), { entryId: e.id, ver: e.proofVer || 0, data: e.proof });
+      rememberProof(e.id, e.proofVer || 0, e.proof);
+    }
+    const movedIds = new Set(legacy.map(e => String(e.id)));
+    await runTransaction(db, async tx => {
+      const snap = await tx.get(trackerDocRef);
+      if (!snap.exists()) return;
+      const data = snap.data();
+      const entries = (Array.isArray(data.entries) ? data.entries : []).map(e =>
+        e.proof && movedIds.has(String(e.id)) ? stripProof(e) : e
+      );
+      tx.set(trackerDocRef, { ...data, entries });
+    });
+    console.log('Migrasi bukti transfer selesai:', legacy.length, 'foto dipindah.');
+  } catch (err) {
+    console.error('Migrasi bukti transfer gagal (akan dicoba lagi nanti):', err);
+  } finally {
+    migrating = false;
+  }
 }
 
 function setSyncStatus(text) {
@@ -336,13 +425,15 @@ onAuthStateChanged(auth, user => {
       applyingRemoteUpdate = true;
       entriesCache = Array.isArray(data.entries) ? data.entries : [];
       totalCache = typeof data.total === 'number' ? data.total : totalCache;
-      localStorage.setItem(KEY, JSON.stringify(entriesCache));
-      localStorage.setItem(DEBT_KEY, String(totalCache));
+      safeSetLocal(KEY, JSON.stringify(stripAll(entriesCache)));
+      safeSetLocal(DEBT_KEY, String(totalCache));
       elTotalDebt.value = totalCache.toLocaleString('id-ID');
       if (!editingId) render();
       applyingRemoteUpdate = false;
+      ensureProofsLoaded(entriesCache);
+      if (!snap.metadata.hasPendingWrites) migrateInlineProofs();
     } else {
-      setDoc(trackerDocRef, { entries: entriesCache, total: totalCache });
+      setDoc(trackerDocRef, { entries: stripAll(entriesCache), total: totalCache });
     }
     setSyncStatus('✅ Tersambung — data sinkron semua device');
   }, err => {
@@ -452,14 +543,20 @@ elPayProof.addEventListener('change', async () => {
   }
 });
 
-function showToast(message, restoreFn, duration) {
+let pendingExpire = null;
+
+function showToast(message, restoreFn, duration, onExpire) {
   clearTimeout(toastTimer);
+  if (pendingExpire) { pendingExpire(); pendingExpire = null; }
   elToastMsg.textContent = message;
+  elUndoBtn.style.display = restoreFn ? '' : 'none';
   elToast.style.display = 'flex';
   pendingRestore = restoreFn;
+  pendingExpire = onExpire || null;
   toastTimer = setTimeout(() => {
     elToast.style.display = 'none';
     pendingRestore = null;
+    if (pendingExpire) { pendingExpire(); pendingExpire = null; }
   }, duration || 8000);
 }
 
@@ -468,6 +565,7 @@ elUndoBtn.addEventListener('click', () => {
     pendingRestore();
     pendingRestore = null;
   }
+  pendingExpire = null;
   clearTimeout(toastTimer);
   elToast.style.display = 'none';
   render();
@@ -481,7 +579,7 @@ function enterEditMode(entry) {
   elPayDate.value = entry.date;
   elPayAmt.value = entry.amount.toLocaleString('id-ID');
   elPayNote.value = entry.note || '';
-  pendingProof = entry.proof || null;
+  pendingProof = getProof(entry);
   elPayProof.value = '';
   showProofPreview(pendingProof);
   elAddBtn.textContent = 'Update pembayaran';
@@ -530,12 +628,13 @@ function render() {
   entries.slice().reverse().forEach(e => {
     const row = document.createElement('div');
     row.className = 'entry-row';
+    const proof = getProof(e);
     row.innerHTML = `
       <div class="entry-left">
         <p class="entry-amt">${fmtRp(e.amount)}</p>
         <p class="entry-date">${fmtDate(e.date)}${e.note ? ' · ' + e.note : ''}</p>
       </div>
-      ${e.proof ? `<img class="entry-proof" src="${e.proof}" data-id="${e.id}" alt="Bukti transfer">` : ''}
+      ${proof ? `<img class="entry-proof" src="${proof}" data-id="${e.id}" alt="Bukti transfer">` : ''}
       <div class="entry-actions">
         <button class="icon-btn edit-btn" data-id="${e.id}" aria-label="Edit">✎</button>
         <button class="icon-btn del-btn" data-id="${e.id}" aria-label="Hapus">✕</button>
@@ -578,21 +677,37 @@ function render() {
       const all = loadEntries();
       const deleted = all.find(e => String(e.id) === id);
       const kept = all.filter(e => String(e.id) !== id);
-      saveEntries(kept);
+      saveEntries(kept).catch(() => {
+        entriesCache = all;
+        render();
+        alert('Gagal menghapus pembayaran, cek koneksi lalu coba lagi.');
+      });
       if (editingId && String(editingId) === id) exitEditMode();
       render();
       if (deleted) {
+        // Dokumen foto baru dihapus setelah waktu Undo habis.
         showToast('Pembayaran ' + fmtRp(deleted.amount) + ' dihapus', () => {
           const current = loadEntries();
           current.push(deleted);
-          saveEntries(current);
+          if (deleted.proof) {
+            setDoc(proofDocRef(deleted.id), { entryId: deleted.id, ver: deleted.proofVer || 0, data: deleted.proof })
+              .catch(err => console.error('Gagal simpan ulang foto bukti:', err));
+          }
+          saveEntries(current).catch(() => {});
+        }, 8000, () => {
+          if (deleted.hasProof || deleted.proof) {
+            deleteDoc(proofDocRef(deleted.id)).catch(err => console.error('Gagal hapus foto bukti:', err));
+          }
         });
       }
     });
   });
 }
 
-elAddBtn.addEventListener('click', () => {
+let saving = false;
+
+elAddBtn.addEventListener('click', async () => {
+  if (saving) return;
   const date = elPayDate.value;
   const amt = parseRupiah(elPayAmt.value);
   const note = elPayNote.value.trim();
@@ -609,22 +724,54 @@ elAddBtn.addEventListener('click', () => {
   }
   elErr.style.display = 'none';
 
-  const entries = loadEntries();
-  if (editingId) {
-    const idx = entries.findIndex(e => String(e.id) === String(editingId));
-    if (idx !== -1) entries[idx] = { ...entries[idx], date, amount: amt, note, proof: pendingProof };
-    saveEntries(entries);
-    exitEditMode();
-  } else {
-    entries.push({ id: Date.now(), date, amount: amt, note, proof: pendingProof });
-    saveEntries(entries);
-    const remaining = Math.max(loadTotal() - entries.reduce((sum, e) => sum + e.amount, 0), 0);
-    sendPaymentNotification(date, amt, note, remaining);
-    elPayAmt.value = '';
-    elPayNote.value = '';
-    elPayProof.value = '';
-    pendingProof = null;
-    showProofPreview(null);
+  const before = loadEntries().slice();
+  const entries = before.slice();
+  const btnLabel = elAddBtn.textContent;
+  saving = true;
+  elAddBtn.disabled = true;
+  elAddBtn.textContent = 'Menyimpan...';
+
+  try {
+    if (editingId) {
+      const idx = entries.findIndex(e => String(e.id) === String(editingId));
+      if (idx === -1) throw new Error('Entri yang diedit tidak ditemukan.');
+      const old = entries[idx];
+      const proofChanged = pendingProof !== getProof(old);
+      const updated = stripProof({ ...old, date, amount: amt, note });
+      updated.hasProof = true;
+      if (proofChanged || old.proof) {
+        updated.proofVer = Date.now();
+        await setDoc(proofDocRef(old.id), { entryId: old.id, ver: updated.proofVer, data: pendingProof });
+        rememberProof(old.id, updated.proofVer, pendingProof);
+      }
+      entries[idx] = updated;
+      await saveEntries(entries);
+      exitEditMode();
+    } else {
+      const id = Date.now();
+      // 1) simpan foto dulu, 2) baru catat entrinya — supaya tidak ada entri tanpa foto.
+      await setDoc(proofDocRef(id), { entryId: id, ver: 0, data: pendingProof });
+      rememberProof(id, 0, pendingProof);
+      entries.push({ id, date, amount: amt, note, hasProof: true });
+      await saveEntries(entries);
+      const remaining = Math.max(loadTotal() - entries.reduce((sum, e) => sum + e.amount, 0), 0);
+      sendPaymentNotification(date, amt, note, remaining);
+      elPayAmt.value = '';
+      elPayNote.value = '';
+      elPayProof.value = '';
+      pendingProof = null;
+      showProofPreview(null);
+      showToast('Pembayaran ' + fmtRp(amt) + ' tersimpan', null, 4000);
+    }
+  } catch (err) {
+    console.error('Gagal simpan pembayaran:', err);
+    entriesCache = before;
+    elErr.textContent = 'Gagal menyimpan pembayaran ke server (' + (err.code || err.message || 'error') + '). Cek koneksi lalu coba lagi — data belum tersimpan.';
+    elErr.style.display = 'block';
+  } finally {
+    saving = false;
+    elAddBtn.disabled = false;
+    if (elAddBtn.textContent === 'Menyimpan...') elAddBtn.textContent = btnLabel;
   }
   render();
 });
@@ -649,7 +796,7 @@ elExportBtn.addEventListener('click', () => {
   const entries = loadEntries().slice().sort((a, b) => a.date.localeCompare(b.date));
   const rows = [['Tanggal', 'Nominal (Rp)', 'Catatan', 'Ada Bukti Transfer']];
   entries.forEach(e => {
-    rows.push([fmtDate(e.date), e.amount, e.note || '', e.proof ? 'Ya' : 'Tidak']);
+    rows.push([fmtDate(e.date), e.amount, e.note || '', (e.proof || e.hasProof) ? 'Ya' : 'Tidak']);
   });
   rows.push([]);
   rows.push(['Total utang awal', loadTotal()]);
@@ -669,6 +816,7 @@ elExportBtn.addEventListener('click', () => {
   URL.revokeObjectURL(url);
 });
 
+entriesCache.forEach(e => { if (!e.proof && e.hasProof) loadProofFromLocal(e.id); });
 render();
 </script>
 </body>
